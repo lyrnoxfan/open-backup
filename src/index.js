@@ -104,8 +104,10 @@ async function listBackups(auth) {
   return names;
 }
 
-async function enforceRetention(env, auth) {
-  const keep = parseInt(env.KEEP || "4", 10);
+async function enforceRetention(env, auth, onlyRepos) {
+  // 解析 KEEP：非法/0/负数一律回退默认 4，避免 slice(NaN)/slice(0) 误删全部历史备份
+  const rawKeep = parseInt(env.KEEP, 10);
+  const keep = Number.isFinite(rawKeep) && rawKeep >= 1 ? rawKeep : 4;
   const names = await listBackups(auth);
   const groups = {};
   for (const n of names) {
@@ -115,6 +117,7 @@ async function enforceRetention(env, auth) {
   }
   const deleted = [];
   for (const repo of Object.keys(groups)) {
+    if (onlyRepos && !onlyRepos.includes(repo)) continue;
     const sorted = groups[repo].sort((a, b) => b.date.localeCompare(a.date));
     for (const old of sorted.slice(keep)) {
       const del = await fetch(`${DAV_BASE}/${encodeURIComponent(old.name)}`, {
@@ -136,15 +139,18 @@ async function runBackup(env) {
   const auth = basicAuth(env.WEBDAV_USER || "your-username", env.WEBDAV_PASS);
   const date = todayStr();
   const result = { date, repos: {} };
+  const okRepos = [];
   for (const repo of REPOS) {
     try {
       result.repos[repo] = { ok: true, ...(await backupRepo(repo, env, date, auth)) };
+      okRepos.push(repo);
     } catch (e) {
       result.repos[repo] = { ok: false, error: String((e && e.message) || e) };
     }
   }
   try {
-    result.retention = await enforceRetention(env, auth);
+    // 只对本次成功备份的仓库做轮转，避免某仓库今天失败仍删旧备份
+    result.retention = await enforceRetention(env, auth, okRepos);
   } catch (e) {
     result.retention = { error: String((e && e.message) || e) };
   }
