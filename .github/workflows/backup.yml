@@ -4,6 +4,11 @@
 #  回读拿到的是传播延迟中的错字节，sha256 对不上，校验一直抖；manifest 仍随包上传，备以后手动核对）。
 # 文件名：<repo>-YYYYMMDD-HHMM.bundle.gz，旁边附 <同名>.manifest.json（仓库、提交 SHA、文件 sha256）
 #
+# 2026-11-29 分片：包已 121MB，p.lyrnox.com 经 Cloudflare、单文件上限 100MB，
+# 整包 PUT 必回 413。改成 80MB 一片（每片都带 .gz 后缀，走 HF 的 LFS 通道），
+# 按序上传，manifest 里记各片 sha256。恢复：按 manifest.parts 顺序 cat 各片
+# 还原成整包，对 manifest.sha256，gunzip 后 git clone 即可。
+#
 # 旧备份永不删除，只增不减。
 #
 # 为什么包一层 gzip：部分 WebDAV（例如把 PUT 转交给 HuggingFace 渠道的图床）会把
@@ -102,16 +107,23 @@ jobs:
           git bundle verify "../$FILE"
           gzip -9 -c "../$FILE" > "../$FILE.gz"
           test -s "../$FILE.gz"
+          # 见文件头：单文件超 100MB 会被 Cloudflare 413 拦下，切成 80MB 一片
+          split -b 80M -d --additional-suffix=.gz "../$FILE.gz" "../$FILE.gz.part"
+          ls -l ../$FILE.gz.part*.gz
           HEAD_SHA=$(git rev-parse HEAD)
           git for-each-ref --format='%(objectname) %(refname)' refs/heads refs/tags > ../refs.txt
           python3 - "$SOURCE_OWNER/$REPO_NAME" "$HEAD_SHA" "../$FILE.gz" ../refs.txt > "../$FILE.gz.manifest.json" <<'PY'
-          import hashlib, json, sys, os, datetime
+          import glob, hashlib, json, sys, os, datetime
           repo, head, path, refs = sys.argv[1:5]
           h = hashlib.sha256(open(path, "rb").read()).hexdigest()
           refs_map = dict(reversed(l.split(" ", 1)) for l in open(refs).read().split("\n") if l)
+          parts = [{"file": os.path.basename(p), "size": os.path.getsize(p),
+                    "sha256": hashlib.sha256(open(p, "rb").read()).hexdigest()}
+                   for p in sorted(glob.glob(path + ".part*.gz"))]
           print(json.dumps({
               "repository": repo, "head_sha": head, "file": os.path.basename(path),
               "size": os.path.getsize(path), "sha256": h, "refs": refs_map,
+              "parts": parts, "part_size": "80M",
               "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
           }, indent=2))
           PY
@@ -136,5 +148,6 @@ jobs:
               *) echo "::error::上传失败 $f (HTTP $code)"; head -c 500 /tmp/dav.out || true; echo; exit 1 ;;
             esac
           }
-          put "$FILE.gz"
+          # 分片按字典序传（part00, part01, ...），manifest 最后传
+          for part in "$FILE.gz.part"*.gz; do put "$part"; done
           put "$FILE.gz.manifest.json"
